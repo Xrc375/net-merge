@@ -157,8 +157,8 @@ func TestEcoModeWithGameMode(t *testing.T) {
 	sl0 := s.slots[0]
 	u := s.trackUDP(sl0, Fam4)
 	for i := 0; i < 12; i++ {
-		now = now.Add(time.Second)
 		for p := 0; p < 20; p++ {
+			now = now.Add(50 * time.Millisecond)
 			u.record(120, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 27015}, now, p%2 == 0)
 		}
 		s.Tick(time.Second)

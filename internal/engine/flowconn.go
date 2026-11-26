@@ -69,6 +69,8 @@ func (b *Balancer) DialPinned(ctx context.Context, host string, port int) (net.C
 	return &slotConn{TCPConn: c.(*net.TCPConn), sl: sl, fam: f, s: b.S, activity: b.S.track(sl, f)}, nil
 }
 
+const gameHoldDuration = 10 * time.Second
+
 // udpFlowActivity tracks per-socket bidirectional UDP packet statistics to detect real-time interactive traffic.
 type udpFlowActivity struct {
 	mu                   sync.Mutex
@@ -82,6 +84,7 @@ type udpFlowActivity struct {
 	collector  *ml.WindowCollector
 	lastSample ml.FeatureSample
 	hasSample  bool
+	holdUntil  time.Time
 }
 
 func (u *udpFlowActivity) record(n int, addr net.Addr, now time.Time, isOut bool) {
@@ -98,6 +101,7 @@ func (u *udpFlowActivity) record(n int, addr net.Addr, now time.Time, isOut bool
 	if u.started.IsZero() || now.Sub(u.lastActive) > 3500*time.Millisecond {
 		u.started = now
 		u.winStart = now
+		u.holdUntil = time.Time{}
 		u.rxPkts, u.txPkts, u.smallPkts, u.bytes = 0, 0, 0, 0
 		u.winRxPkts, u.winTxPkts, u.winBytes = 0, 0, 0
 	}
@@ -125,7 +129,7 @@ func (u *udpFlowActivity) record(n int, addr net.Addr, now time.Time, isOut bool
 		u.winRxPkts++
 	}
 	u.winBytes += int64(n)
-	
+
 	if u.collector == nil {
 		u.collector = ml.NewWindowCollector("traffic_features.csv")
 	}
@@ -133,23 +137,29 @@ func (u *udpFlowActivity) record(n int, addr net.Addr, now time.Time, isOut bool
 		u.lastSample = sample
 		u.hasSample = true
 	}
-		
 }
 
 func (u *udpFlowActivity) isGameLike(now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
-	// 保留 3.5 秒 Alt-Tab 降頻容忍與 5 秒持續門檻，作為時序平滑後處理
+	// 若完全無封包超過 3.5 秒（例如已退出遊戲），立即解除鎖定
 	if u.started.IsZero() || now.Sub(u.lastActive) > 3500*time.Millisecond {
+		u.holdUntil = time.Time{}
 		return false
 	}
 	if now.Sub(u.started).Seconds() < 5.0 || !u.hasSample {
 		return false
 	}
 
-	// 改由權重折疊後的 Edge ML 模型推論互動流量機率
-	return ml.PredictInteractiveProb(u.lastSample) >= 0.5
+	// Edge ML 判定為互動流量時，刷新 10 秒遲滯鎖定期
+	if ml.PredictInteractiveProb(u.lastSample) >= 0.5 {
+		u.holdUntil = now.Add(gameHoldDuration)
+		return true
+	}
+
+	// 單一視窗波動或切窗降頻時，只要仍在 10 秒鎖定期內且仍有封包，維持專道保護
+	return now.Before(u.holdUntil)
 }
 
 type slotPacketConn struct {
@@ -196,7 +206,7 @@ func (b *Balancer) ListenUDP(ctx context.Context, f Family) (net.PacketConn, err
 	tried := map[string]struct{}{}
 	lastErr := errors.New("no usable network adapter")
 	for {
-		sl := b.S.AcquireFor(f, tried)
+		sl := b.S.AcquireUDPFor(f, tried)
 		if sl == nil {
 			return nil, lastErr
 		}

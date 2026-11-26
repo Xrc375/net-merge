@@ -501,9 +501,9 @@ func TestGameModeSteersNewFlows(t *testing.T) {
 	sl0 := s.slots[0]
 	u := s.trackUDP(sl0, Fam4)
 	for i := 0; i < 12; i++ {
-		now = now.Add(time.Second)
 		for p := 0; p < 20; p++ {
-			u.record(120, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 27015}, now, p%6 == 0)
+			now = now.Add(50 * time.Millisecond)
+			u.record(120, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 27015}, now, p%2 == 0)
 		}
 		s.Tick(time.Second)
 	}
@@ -538,9 +538,9 @@ func TestGameModeActivityWindowAndIgnoredPorts(t *testing.T) {
 
 	// Sustaining small UDP packets for 6s should start a fresh window and steer new TCP flows to eth1.
 	for i := 0; i < 6; i++ {
-		now = now.Add(time.Second)
-		for p := 0; p < 12; p++ {
-			u.record(120, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 27015}, now, p%6 == 0)
+		for p := 0; p < 20; p++ {
+			now = now.Add(50 * time.Millisecond)
+			u.record(120, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 27015}, now, p%2 == 0)
 		}
 		s.Tick(time.Second)
 	}

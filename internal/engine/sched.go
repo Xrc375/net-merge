@@ -47,7 +47,6 @@ type Slot struct {
 	active, total, failed atomic.Int64 // active is across families (idle check on removal)
 	actF                  [2]atomic.Int64
 	bytesIn, bytesOut     [2]atomic.Int64
-	probing               [2]atomic.Bool
 	limit                 atomic.Pointer[limitPair] // nil = unlimited; see limit.go
 
 	// guarded by Scheduler.mu
@@ -56,6 +55,8 @@ type Slot struct {
 	state           [2]linkState
 	lastProbe       [2]time.Time
 	downUntil       [2]time.Time
+	probing         [2]bool
+	probePending    [2]bool
 	probeGen        [2]uint64
 	lastIn, lastOut [2]int64
 	rateIn, rateOut [2]float64 // bytes/s over the last tick
@@ -97,6 +98,7 @@ func (s *Scheduler) untrack(sl *Slot, f Family, a *flowActivity) {
 	delete(sl.flows[f], a)
 	s.mu.Unlock()
 }
+
 func (s *Scheduler) trackUDP(sl *Slot, f Family) *udpFlowActivity {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -107,6 +109,7 @@ func (s *Scheduler) trackUDP(sl *Slot, f Family) *udpFlowActivity {
 	sl.udpFlows[f][u] = struct{}{}
 	return u
 }
+
 func (s *Scheduler) untrackUDP(sl *Slot, f Family, u *udpFlowActivity) {
 	s.mu.Lock()
 	delete(sl.udpFlows[f], u)
@@ -538,15 +541,6 @@ func (s *Scheduler) SetState(sl *Slot, f Family, up bool) {
 	s.applyStateLocked(sl, f, up)
 }
 
-func (s *Scheduler) setStateGen(sl *Slot, f Family, up bool, gen uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sl.probeGen[f] != gen {
-		return
-	}
-	s.applyStateLocked(sl, f, up)
-}
-
 func (s *Scheduler) applyStateLocked(sl *Slot, f Family, up bool) {
 	if up {
 		sl.state[f] = stateUp
@@ -629,4 +623,79 @@ func (s *Scheduler) AcquirePreferred(prefKey string, f Family, skip map[string]s
 	}
 	s.mu.Unlock()
 	return s.AcquireFor(f, skip)
+}
+
+// AcquireUDPFor 實作「條件式主卡優先」：
+// 1. 僅從最佳健康層級 (tier) 中挑選，主卡斷線時自動故障轉移至副卡。
+// 2. 若健康主卡 (pool[0]) 尚未被標記 gameActive，直接優先分配給主卡，
+//    避免遊戲/視訊一進場就因主卡有零星 TCP 連線而被擠去手機熱點。
+// 3. 若主卡已啟動 gameActive (+1000)，則退回標準代價公式，將後續新建的
+//    QUIC/YouTube 4K 等背景 UDP 自動隔離至副卡。
+func (s *Scheduler) AcquireUDPFor(f Family, skip map[string]struct{}) *Slot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+
+	var tiers [3][]*Slot
+	for _, sl := range s.slots {
+		if !sl.present || sl.ip(f) == nil {
+			continue
+		}
+		if _, no := skip[sl.key]; no {
+			continue
+		}
+		t := 1
+		switch {
+		case now.Before(sl.downUntil[f]) || sl.state[f] == stateDown:
+			t = 2
+		case sl.state[f] == stateUp:
+			t = 0
+		}
+		tiers[t] = append(tiers[t], sl)
+	}
+	var pool []*Slot
+	for _, tier := range tiers {
+		if len(tier) > 0 {
+			pool = tier
+			break
+		}
+	}
+	if len(pool) == 0 {
+		return nil
+	}
+
+	// 條件式主卡優先：主卡健康且尚未觸發即時專道隔離時，優先走主卡
+	primary := pool[0]
+	if !(s.gameMode && primary.gameActive && len(pool) > 1) {
+		primary.active.Add(1)
+		primary.actF[f].Add(1)
+		primary.total.Add(1)
+		return primary
+	}
+
+	// 主卡已鎖定即時專道 (+1000) 時，改走標準加權評分，把新 UDP (如 QUIC 下載) 導向副卡
+	start := rand.IntN(len(pool))
+	var best *Slot
+	bestScore := math.Inf(1)
+	for i := range pool {
+		sl := pool[(start+i)%len(pool)]
+		load := sl.actF[f].Load()
+		if s.auto {
+			load = sl.busy(f)
+		}
+		score := float64(load+1) / sl.weight[f]
+		if s.gameMode && sl.gameActive && len(pool) > 1 {
+			score += 1000
+		}
+		if s.ecoMode && sl.ecoSleep && len(pool) > 1 {
+			score += 10000
+		}
+		if score < bestScore {
+			best, bestScore = sl, score
+		}
+	}
+	best.active.Add(1)
+	best.actF[f].Add(1)
+	best.total.Add(1)
+	return best
 }
